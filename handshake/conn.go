@@ -35,6 +35,10 @@ const (
 // ClientName is what the relay names itself in its connection attributes.
 var ClientName = "vdb"
 
+// Collation is the utf8mb4 collation id the relay's handshake names; a server
+// that lacks the default is given another by its product.
+var Collation byte = 255 // utf8mb4_0900_ai_ci
+
 // probeMethod is a client method no server plug-in uses: naming it makes the
 // Source answer with a method switch carrying the account's own method and
 // challenge, for unknown users too, so it reveals nothing.
@@ -86,7 +90,7 @@ func Dial(addr string, tlsCfg *tls.Config, timeout time.Duration) (*Conn, error)
 	req := make([]byte, 32)
 	binary.LittleEndian.PutUint32(req, clientCaps())
 	binary.LittleEndian.PutUint32(req[4:], 1<<24)
-	req[8] = 255 // utf8mb4_0900_ai_ci
+	req[8] = Collation
 	if err := c.writePacket(req); err != nil {
 		raw.Close()
 		return nil, VDBDeny("Source TLS request failed: " + err.Error())
@@ -140,7 +144,7 @@ func (c *Conn) Respond(user string, answer []byte, method string) error {
 	b := make([]byte, 32)
 	binary.LittleEndian.PutUint32(b, clientCaps())
 	binary.LittleEndian.PutUint32(b[4:], 1<<24)
-	b[8] = 255
+	b[8] = Collation
 	b = append(append(b, user...), 0)
 	b = append(lenenc(b, len(answer)), answer...)
 	b = append(append(b, method...), 0)
