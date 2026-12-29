@@ -2,7 +2,7 @@
 // doc 11 §2): the Source decides every login. One Login per login connection
 // runs the state machine start → challenged → (need_password) → done, and any
 // state → closed on abort. The password, when the Source asks for it, is sent
-// over verified TLS and wiped.
+// over TLS, or without TLS encrypted with the Source's public key, and wiped.
 package login
 
 import (
@@ -22,17 +22,23 @@ type Account struct {
 
 // Relay opens Login sessions to the Source.
 type Relay struct {
-	Addr    string
-	TLS     *tls.Config
-	Timeout time.Duration
+	Addr string
+	TLS  *tls.Config
+	// RequireTLS refuses a Source without TLS.
+	RequireTLS bool
+	Timeout    time.Duration
 	// Success does what follows a login, on the still open connection to the
 	// Source: reading who logged in and making sure the account exists. method
 	// is the account's login method. An error refuses the login.
 	Success func(conn *handshake.Conn, method string) (Account, error)
 	// Methods are login methods beyond the two both servers have, by name:
 	// each turns the client's password into the packet the Source expects.
-	// The packet goes over verified TLS only.
+	// The packet must be safe to send without TLS.
 	Methods map[string]func(password, nonce []byte) []byte
+	// PasswordMethods are login methods, by name, that take the password
+	// itself, with the byte that asks for the Source's public key when there is
+	// no TLS.
+	PasswordMethods map[string]byte
 
 	Accepted, Refused, PasswordAsked atomic.Int64
 }
@@ -83,13 +89,13 @@ func refused(err error) Result {
 	return Result{Code: 1045, Message: err.Error()}
 }
 
-// Begin dials the Source, upgrades to TLS and learns the account's method and
+// Begin dials the Source and learns the account's method and
 // challenge. It returns the challenge to send to the client.
 func (l *Login) Begin(user, host, method string) ([]byte, Result) {
 	if l.state != Start {
 		return nil, Result{Code: 1045, Message: "login out of order"}
 	}
-	c, err := handshake.Dial(l.r.Addr, l.r.TLS, l.r.Timeout)
+	c, err := handshake.Dial(l.r.Addr, l.r.TLS, l.r.RequireTLS, l.r.Timeout)
 	if err != nil {
 		l.state = Closed
 		l.r.Refused.Add(1)
@@ -155,14 +161,19 @@ func (l *Login) Password(pw []byte) Result {
 		return Result{Code: 1045, Message: "login out of order"}
 	}
 	var out []byte
+	var err error
 	switch l.pending {
 	case "sha2-full":
-		out = append(append(out, pw...), 0) // over verified TLS only (Dial refuses without it)
+		out, err = l.conn.SealPassword(pw, l.nonce, handshake.Sha2KeyRequest)
 	case handshake.Native:
 		out = handshake.ScrambleNative(pw, l.pendNonce)
 	case handshake.Sha2:
 		out = handshake.ScrambleSha2(pw, l.pendNonce)
 	default:
+		if req, ok := l.r.PasswordMethods[l.pending]; ok {
+			out, err = l.conn.SealPassword(pw, l.pendNonce, req)
+			break
+		}
 		if f := l.r.Methods[l.pending]; f != nil {
 			out = f(pw, l.pendNonce)
 			break
@@ -171,15 +182,21 @@ func (l *Login) Password(pw []byte) Result {
 		l.r.Refused.Add(1)
 		return Result{Code: 1045, Message: "the Source account uses the " + l.pending + " login method, which VDB does not support"}
 	}
-	pending := l.pending
+	if err != nil {
+		l.Abort()
+		l.r.Refused.Add(1)
+		return refused(err)
+	}
+	pending, nonce := l.pending, l.pendNonce
 	l.pending = ""
 	step, m, n, err := l.conn.Send(out)
 	handshake.Wipe(out)
 	if err == nil && step == handshake.FullAuth && pending == handshake.Sha2 {
 		// Switched to caching_sha2 and its cache is cold: send the password itself.
-		out = append(append([]byte(nil), pw...), 0)
-		step, m, n, err = l.conn.Send(out)
-		handshake.Wipe(out)
+		if out, err = l.conn.SealPassword(pw, nonce, handshake.Sha2KeyRequest); err == nil {
+			step, m, n, err = l.conn.Send(out)
+			handshake.Wipe(out)
+		}
 	}
 	if err == nil && step != handshake.OK {
 		l.Abort()

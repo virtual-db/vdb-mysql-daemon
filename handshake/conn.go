@@ -4,8 +4,13 @@ package handshake
 
 import (
 	"bufio"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha1"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
+	"encoding/pem"
 	"fmt"
 	"net"
 	"strings"
@@ -35,6 +40,10 @@ const (
 // ClientName is what the relay names itself in its connection attributes.
 var ClientName = "vdb"
 
+// Collation is the utf8mb4 collation id the relay's handshake names; a server
+// that lacks the default is given another by its product.
+var Collation byte = 255 // utf8mb4_0900_ai_ci
+
 // probeMethod is a client method no server plug-in uses: naming it makes the
 // Source answer with a method switch carrying the account's own method and
 // challenge, for unknown users too, so it reveals nothing.
@@ -46,19 +55,25 @@ type Conn struct {
 	c         net.Conn
 	br        *bufio.Reader
 	seq       byte
+	secure    bool
 	nonce     []byte
 	Version   string
 	ServerDef string // the Source's default method from the greeting
 }
 
-func clientCaps() uint32 {
-	return capLongPassword | capLongFlag | capProtocol41 | capSSL | capTransactions | capSecureConn |
+func (c *Conn) clientCaps() uint32 {
+	var ssl uint32
+	if c.secure {
+		ssl = capSSL
+	}
+	return ssl | capLongPassword | capLongFlag | capProtocol41 | capTransactions | capSecureConn |
 		capMultiResults | capPluginAuth | capPluginAuthLenenc | capConnectAttrs
 }
 
-// Dial connects, reads the greeting and upgrades to verified TLS. A Source
-// that does not offer TLS is refused before anything else is sent (D-41).
-func Dial(addr string, tlsCfg *tls.Config, timeout time.Duration) (*Conn, error) {
+// Dial connects, reads the greeting and upgrades to TLS when the Source offers
+// it. With requireTLS a Source that does not is refused before anything else is
+// sent; otherwise the connection stays unencrypted.
+func Dial(addr string, tlsCfg *tls.Config, requireTLS bool, timeout time.Duration) (*Conn, error) {
 	raw, err := net.DialTimeout("tcp", addr, timeout)
 	if err != nil {
 		return nil, VDBDeny("VDB could not reach the Source: " + err.Error())
@@ -80,13 +95,17 @@ func Dial(addr string, tlsCfg *tls.Config, timeout time.Duration) (*Conn, error)
 		return nil, err
 	}
 	if caps&capSSL == 0 || tlsCfg == nil {
-		raw.Close()
-		return nil, VDBDeny("VDB requires TLS to the Source, and the Source does not offer it")
+		if requireTLS {
+			raw.Close()
+			return nil, VDBDeny("VDB requires TLS to the Source, and the Source does not offer it")
+		}
+		return c, nil
 	}
+	c.secure = true
 	req := make([]byte, 32)
-	binary.LittleEndian.PutUint32(req, clientCaps())
+	binary.LittleEndian.PutUint32(req, c.clientCaps())
 	binary.LittleEndian.PutUint32(req[4:], 1<<24)
-	req[8] = 255 // utf8mb4_0900_ai_ci
+	req[8] = Collation
 	if err := c.writePacket(req); err != nil {
 		raw.Close()
 		return nil, VDBDeny("Source TLS request failed: " + err.Error())
@@ -94,10 +113,65 @@ func Dial(addr string, tlsCfg *tls.Config, timeout time.Duration) (*Conn, error)
 	tc := tls.Client(raw, tlsCfg)
 	if err := tc.Handshake(); err != nil {
 		raw.Close()
-		return nil, VDBDeny("Source TLS certificate refused: " + err.Error())
+		return nil, VDBDeny("Source TLS handshake failed: " + err.Error())
 	}
 	c.c, c.br = tc, bufio.NewReader(tc)
 	return c, nil
+}
+
+// Request bytes for the Source's RSA public key.
+const (
+	Sha2KeyRequest   = 2 // caching_sha2_password
+	Sha256KeyRequest = 1 // sha256_password
+)
+
+// SealPassword returns the packet that gives the Source the password itself.
+// Over TLS that is the password. Without TLS it is never sent in clear: it is
+// encrypted with the Source's RSA public key, asked for with request, as the
+// mysql client does with --get-server-public-key. nonce is the challenge of the
+// method in use.
+func (c *Conn) SealPassword(pw, nonce []byte, request byte) ([]byte, error) {
+	plain := append(append([]byte(nil), pw...), 0)
+	if c.secure {
+		return plain, nil
+	}
+	defer Wipe(plain)
+	if len(nonce) == 0 {
+		return nil, VDBDeny("the Source sent no challenge to protect the password with")
+	}
+	if err := c.writePacket([]byte{request}); err != nil {
+		return nil, VDBDeny("Source connection lost: " + err.Error())
+	}
+	p, err := c.readPacket()
+	if err != nil {
+		return nil, VDBDeny("Source connection lost: " + err.Error())
+	}
+	if len(p) > 0 && p[0] == 0xff {
+		return nil, ParseErr(p)
+	}
+	if len(p) < 2 || p[0] != 0x01 {
+		return nil, VDBDeny("the Source sent no public key")
+	}
+	block, _ := pem.Decode(p[1:])
+	if block == nil {
+		return nil, VDBDeny("the Source's public key is not PEM")
+	}
+	key, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		return nil, VDBDeny("the Source's public key is not readable: " + err.Error())
+	}
+	pub, ok := key.(*rsa.PublicKey)
+	if !ok {
+		return nil, VDBDeny("the Source's public key is not an RSA key")
+	}
+	for i := range plain {
+		plain[i] ^= nonce[i%len(nonce)]
+	}
+	out, err := rsa.EncryptOAEP(sha1.New(), rand.Reader, pub, plain, nil)
+	if err != nil {
+		return nil, VDBDeny("password encryption failed: " + err.Error())
+	}
+	return out, nil
 }
 
 // parseGreeting reads the initial handshake (protocol 10).
@@ -138,9 +212,9 @@ func (c *Conn) parseGreeting(g []byte) (uint32, error) {
 // Respond sends HandshakeResponse41 with an answer computed elsewhere.
 func (c *Conn) Respond(user string, answer []byte, method string) error {
 	b := make([]byte, 32)
-	binary.LittleEndian.PutUint32(b, clientCaps())
+	binary.LittleEndian.PutUint32(b, c.clientCaps())
 	binary.LittleEndian.PutUint32(b[4:], 1<<24)
-	b[8] = 255
+	b[8] = Collation
 	b = append(append(b, user...), 0)
 	b = append(lenenc(b, len(answer)), answer...)
 	b = append(append(b, method...), 0)
